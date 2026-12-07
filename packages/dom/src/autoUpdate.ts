@@ -3,6 +3,7 @@ import {
   getDocumentElement,
   getOverflowAncestors,
   getWindow,
+  isElement,
 } from '@floating-ui/utils/dom';
 
 import type {ClientRectObject} from '@floating-ui/core';
@@ -69,10 +70,6 @@ function observeMove(
 
     if (!skip) {
       onMove();
-    }
-
-    if (!width || !height) {
-      return;
     }
 
     const insetTop = floor(top);
@@ -180,6 +177,65 @@ export function autoUpdate(
 
   const referenceEl = unwrapElement(reference);
 
+  let scrollFrameId = -1;
+
+  function cancelScheduledUpdate() {
+    if (scrollFrameId !== -1) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(scrollFrameId);
+      }
+      scrollFrameId = -1;
+    }
+  }
+
+  function updateImmediately() {
+    cancelScheduledUpdate();
+    update();
+  }
+
+  function scheduleUpdate() {
+    if (scrollFrameId !== -1) {
+      return;
+    }
+
+    if (typeof requestAnimationFrame !== 'function') {
+      update();
+      return;
+    }
+
+    scrollFrameId = requestAnimationFrame(() => {
+      scrollFrameId = -1;
+      update();
+    });
+  }
+
+  const rootDocument = (referenceEl || floating)?.ownerDocument;
+
+  // Overflow ancestors are captured once for the common case, but the
+  // floating element can be moved (for example into a portal) after setup.
+  // A document-level capture listener also catches scroll events from the new
+  // ancestor without rebinding on every possible DOM move. The target check
+  // prevents scroll events from unrelated, stale ancestors from updating.
+  function isCurrentScrollTarget(event: Event) {
+    const target = event.target;
+
+    if (!isElement(target)) {
+      return true;
+    }
+
+    return (
+      (referenceEl != null &&
+        (target === referenceEl || target.contains(referenceEl))) ||
+      (floating != null && (target === floating || target.contains(floating)))
+    );
+  }
+
+  function handleScroll(event: Event) {
+    if (ancestorScroll && isCurrentScrollTarget(event)) {
+      scheduleUpdate();
+    }
+  }
+
   const ancestors =
     ancestorScroll || ancestorResize
       ? [
@@ -189,13 +245,20 @@ export function autoUpdate(
       : [];
 
   ancestors.forEach((ancestor) => {
-    ancestorScroll && ancestor.addEventListener('scroll', update);
-    ancestorResize && ancestor.addEventListener('resize', update);
+    ancestorScroll && ancestor.addEventListener('scroll', handleScroll);
+    ancestorResize && ancestor.addEventListener('resize', updateImmediately);
   });
+
+  if (ancestorScroll && rootDocument) {
+    rootDocument.addEventListener('scroll', handleScroll, {
+      capture: true,
+      passive: true,
+    });
+  }
 
   const cleanupIo =
     referenceEl && layoutShift
-      ? observeMove(referenceEl, update, ancestorResize)
+      ? observeMove(referenceEl, updateImmediately, ancestorResize)
       : null;
 
   let reobserveFrame = -1;
@@ -253,7 +316,7 @@ export function autoUpdate(
         reobserveAfterReferenceResize = referenceResized;
       }
 
-      update();
+      updateImmediately();
     });
 
     if (referenceEl && !animationFrame) {
@@ -276,7 +339,7 @@ export function autoUpdate(
     const nextRefRect = getBoundingClientRect(reference);
 
     if (prevRefRect && !rectsAreEqual(prevRefRect, nextRefRect)) {
-      update();
+      updateImmediately();
     }
 
     prevRefRect = nextRefRect;
@@ -287,10 +350,16 @@ export function autoUpdate(
 
   return () => {
     ancestors.forEach((ancestor) => {
-      ancestorScroll && ancestor.removeEventListener('scroll', update);
-      ancestorResize && ancestor.removeEventListener('resize', update);
+      ancestorScroll && ancestor.removeEventListener('scroll', handleScroll);
+      ancestorResize &&
+        ancestor.removeEventListener('resize', updateImmediately);
     });
 
+    if (ancestorScroll && rootDocument) {
+      rootDocument.removeEventListener('scroll', handleScroll, true);
+    }
+
+    cancelScheduledUpdate();
     cleanupIo?.();
     resizeObserver?.disconnect();
     resizeObserver = null;

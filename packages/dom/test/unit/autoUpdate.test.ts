@@ -11,6 +11,19 @@ const inBrowser = typeof IntersectionObserver === 'function';
 let reference: HTMLElement;
 let floating: HTMLElement;
 
+function nextFrames(count: number) {
+  return new Promise<void>((resolve) => {
+    function tick(remaining: number) {
+      if (remaining === 0) {
+        resolve();
+      } else {
+        requestAnimationFrame(() => tick(remaining - 1));
+      }
+    }
+    tick(count);
+  });
+}
+
 beforeEach(() => {
   reference = document.createElement('div');
   floating = document.createElement('div');
@@ -113,6 +126,130 @@ test.runIf(inBrowser)(
   },
 );
 
+test.runIf(inBrowser)(
+  'coalesces scroll updates into one animation frame and reads the latest position',
+  async () => {
+    const scroller = document.createElement('div');
+    const content = document.createElement('div');
+    scroller.style.cssText = 'width: 200px; height: 100px; overflow: auto;';
+    content.style.height = '500px';
+    document.body.append(scroller);
+    scroller.append(reference, content);
+
+    const scrollTops: number[] = [];
+    const update = vi.fn(() => scrollTops.push(scroller.scrollTop));
+    const cleanup = autoUpdate(reference, floating, update, {
+      ancestorResize: false,
+      elementResize: false,
+      layoutShift: false,
+    });
+    update.mockClear();
+    scrollTops.length = 0;
+
+    [10, 20, 30].forEach((scrollTop) => {
+      scroller.scrollTop = scrollTop;
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+
+    expect(update).not.toHaveBeenCalled();
+
+    await nextFrames(2);
+
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(scrollTops).toEqual([30]);
+
+    cleanup();
+    scroller.remove();
+  },
+);
+
+test.runIf(inBrowser)(
+  'flushes a pending scroll update immediately when the window resizes',
+  async () => {
+    const scroller = document.createElement('div');
+    scroller.style.cssText = 'width: 200px; height: 100px; overflow: auto;';
+    scroller.append(reference);
+    document.body.append(scroller);
+
+    const update = vi.fn();
+    const cleanup = autoUpdate(reference, floating, update, {
+      ancestorResize: true,
+      elementResize: false,
+      layoutShift: false,
+    });
+    update.mockClear();
+
+    scroller.dispatchEvent(new Event('scroll'));
+    expect(update).not.toHaveBeenCalled();
+
+    window.dispatchEvent(new Event('resize'));
+    expect(update).toHaveBeenCalledTimes(1);
+
+    await nextFrames(1);
+    expect(update).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    scroller.remove();
+  },
+);
+
+test.runIf(inBrowser)(
+  'stops following a stale scroll ancestor after the elements are reparented',
+  async () => {
+    const oldScroller = document.createElement('div');
+    const newScroller = document.createElement('div');
+    oldScroller.style.cssText = 'width: 200px; height: 100px; overflow: auto;';
+    newScroller.style.cssText =
+      'width: 200px; height: 100px; overflow: auto;';
+    document.body.append(oldScroller, newScroller);
+    oldScroller.append(reference, floating);
+
+    const update = vi.fn();
+    const cleanup = autoUpdate(reference, floating, update, {
+      ancestorResize: false,
+      elementResize: false,
+      layoutShift: false,
+    });
+    update.mockClear();
+
+    newScroller.append(reference, floating);
+
+    oldScroller.dispatchEvent(new Event('scroll'));
+    await nextFrames(1);
+    expect(update).not.toHaveBeenCalled();
+
+    newScroller.dispatchEvent(new Event('scroll'));
+    await nextFrames(1);
+    expect(update).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    oldScroller.remove();
+    newScroller.remove();
+  },
+);
+
+test.runIf(inBrowser)(
+  'observes layout shift when the reference starts with zero height',
+  async () => {
+    reference.style.height = '0px';
+    const update = vi.fn();
+    const cleanup = autoUpdate(reference, floating, update, {
+      ancestorScroll: false,
+      ancestorResize: false,
+      elementResize: false,
+      layoutShift: true,
+    });
+    update.mockClear();
+
+    reference.style.height = '80px';
+    await nextFrames(4);
+
+    expect(update).toHaveBeenCalled();
+
+    cleanup();
+  },
+);
+
 describe.runIf(inBrowser)('elementResize', () => {
   const loopErrors: string[] = [];
 
@@ -123,19 +260,6 @@ describe.runIf(inBrowser)('elementResize', () => {
       // assertions below check it instead.
       event.preventDefault();
     }
-  }
-
-  function nextFrames(count: number) {
-    return new Promise<void>((resolve) => {
-      function tick(remaining: number) {
-        if (remaining === 0) {
-          resolve();
-        } else {
-          requestAnimationFrame(() => tick(remaining - 1));
-        }
-      }
-      tick(count);
-    });
   }
 
   function computeWith(middleware: Middleware[]) {
